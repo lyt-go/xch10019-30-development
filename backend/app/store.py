@@ -31,19 +31,32 @@ class Store:
         return sqlite3.connect(self.path, timeout=10)
 
     @contextmanager
-    def edit(self, module):
+    def edit_many(self, modules):
+        """Open one write transaction and expose the named modules' records.
+
+        Handing over equipment touches the handover form, the equipment ledger and
+        the patrol log at the same time.  They must be persisted together, otherwise
+        a crash between the writes leaves the physical item with two custodians.
+        """
+        names = list(dict.fromkeys(modules))
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            records = self.read(db, module)
-            token = self.active.set((db, module, records))
+            records = {name: self.read(db, name) for name in names}
+            token = self.active.set((db, records))
             try:
-                yield
-                db.execute(
-                    "UPDATE modules SET records=? WHERE name=?",
-                    (json.dumps(records, ensure_ascii=False), module),
-                )
+                yield records
+                for name, rows in records.items():
+                    db.execute(
+                        "UPDATE modules SET records=? WHERE name=?",
+                        (json.dumps(rows, ensure_ascii=False), name),
+                    )
             finally:
                 self.active.reset(token)
+
+    @contextmanager
+    def edit(self, module):
+        with self.edit_many([module]) as records:
+            yield records[module]
 
     @staticmethod
     def read(db, module):
@@ -58,8 +71,8 @@ class Store:
     def rows(self, module):
         active = self.active.get()
         if active:
-            db, current, records = active
-            return records if module == current else self.read(db, module)
+            db, records = active
+            return records[module] if module in records else self.read(db, module)
         with closing(self.connect()) as db:
             return self.read(db, module)
 
